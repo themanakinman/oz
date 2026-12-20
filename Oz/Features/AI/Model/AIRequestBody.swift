@@ -24,8 +24,11 @@ enum AIRequestBody {
             "stream": true
         ]
         // OpenRouter's own search layer, so it works for every model it routes.
-        if input.webSearch, configuration.provider == .openRouter {
-            body["plugins"] = [["id": "web"]]
+        // Skip re-searching on follow-up local tool rounds where the model is iterating on tool results.
+        if input.webSearch, configuration.provider == .openRouter,
+            !input.messages.contains(where: { $0.role == .tool })
+        {
+            body["plugins"] = [["id": "web", "max_results": 3]]
         }
         if let effort = configuration.effort, configuration.provider == .openRouter {
             body["reasoning"] = ["effort": effort]
@@ -54,20 +57,37 @@ enum AIRequestBody {
             ([input.instructions]
             + input.messages.compactMap { $0.role == .system ? $0.text : nil })
             .compactMap { $0?.nonEmpty }
+        let cache = ["type": "ephemeral"]
+        var messages = anthropicMessages(input.messages)
+        if !input.tools.isEmpty, var last = messages.last,
+            var blocks = last["content"] as? [[String: Any]], !blocks.isEmpty,
+            blocks.last?["type"] as? String == "tool_result"
+        {
+            blocks[blocks.count - 1]["cache_control"] = cache
+            last["content"] = blocks
+            messages[messages.count - 1] = last
+        }
         var body: [String: Any] = [
             "model": configuration.model,
-            "messages": anthropicMessages(input.messages),
+            "messages": messages,
             "max_tokens": input.maxOutputTokens,
             "stream": true
         ]
-        if !systemParts.isEmpty { body["system"] = systemParts.joined(separator: "\n\n") }
+        if !systemParts.isEmpty {
+            let systemText = systemParts.joined(separator: "\n\n")
+            body["system"] = input.tools.isEmpty
+                ? systemText
+                : [["type": "text", "text": systemText, "cache_control": cache]]
+        }
         if !input.tools.isEmpty {
-            body["tools"] = input.tools.map {
+            var encodedTools: [[String: Any]] = input.tools.map {
                 [
                     "name": $0.name, "description": $0.description,
                     "input_schema": $0.parameters.jsonObject
                 ]
             }
+            encodedTools[encodedTools.count - 1]["cache_control"] = cache
+            body["tools"] = encodedTools
         }
         return body
     }

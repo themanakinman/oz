@@ -531,6 +531,7 @@ run ai-chat-test           Oz/Features/AI/Model/AIRequest.swift \
                            Oz/Features/AI/Model/AIFileTools.swift \
                            Oz/Features/AI/Model/AIConnection.swift \
                            Oz/Features/AI/Model/AppleIntelligence.swift \
+                           Oz/Features/AI/Model/ChatGPTSubscription.swift \
                            Oz/Features/AI/Model/AIAttachmentPolicy.swift \
                            Oz/Features/AI/Model/AIRetention.swift \
                            Oz/Features/AI/Model/AITool.swift \

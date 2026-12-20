@@ -42,7 +42,7 @@ final class FileSearchSession {
         policy = FileSearchPolicy(
             scopes: FileSearchScope.defaultScopes, ignorePatterns: [],
             homeDirectory: homeDirectory)
-        debounce = .milliseconds(120)
+        debounce = .milliseconds(60)
         searchOperation = { query, filter, policy in
             try await Task.detached(priority: .userInitiated) {
                 try FileSearchService.search(query: query, policy: policy, filter: filter)
@@ -77,6 +77,10 @@ final class FileSearchSession {
         guard request != self.request || state == .failed else { return }
         revision &+= 1
         self.request = request
+        // Drop stale hits that no longer match so root search falls back without waiting on Spotlight.
+        if !query.isEmpty, !results.isEmpty {
+            results.removeAll { !FileSearchQuery.matches(filename: $0.name, query: query) }
+        }
         state = .searching
         // No debounce on the blank screen: there is no next keystroke for it to coalesce with.
         pendingSearch = PendingSearch(

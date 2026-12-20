@@ -39,6 +39,7 @@ enum AntigravityToolProtocol {
                 """
                 Oz supplies the tools below. Return structured JSON with text and calls.
                 To use a tool, put its exact name and JSON-encoded argument object in calls.
+                Batch independent tool calls into a single calls array instead of one call per round; Oz executes them in parallel.
                 Do not invent results. Oz executes calls and returns tool results in the conversation.
                 Use only the offered tool names. When finished, return the answer in text and empty calls.
                 """)
@@ -64,6 +65,25 @@ enum AntigravityToolProtocol {
         }
         sections.append("Conversation:\n" + (try jsonString(messages)))
         return sections.joined(separator: "\n\n")
+    }
+
+    /// Incremental follow-up for a persistent `agy` session that already holds prior rounds.
+    static func followUpPrompt(_ request: AIRequest) throws -> String? {
+        guard let lastAssistant = request.messages.lastIndex(where: { $0.role == .assistant }) else {
+            return nil
+        }
+        let results: [[String: Any]] = request.messages[(lastAssistant + 1)...].compactMap { message in
+            guard let result = message.toolResult else { return nil }
+            return [
+                "tool_result": [
+                    "id": result.callID,
+                    "content": result.content,
+                    "is_error": result.isError
+                ]
+            ]
+        }
+        guard !results.isEmpty else { return nil }
+        return "Tool results (continue with structured JSON text and calls):\n" + (try jsonString(results))
     }
 
     private static func jsonString(_ object: Any) throws -> String {

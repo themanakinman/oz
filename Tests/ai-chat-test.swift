@@ -46,6 +46,9 @@ struct AIChatTests {
         await anUnlimitedToolLoopRunsPastEveryStep()
         await anUnlimitedToolLoopStopsWhenItsHistoryIsFull()
         await toolOutputIsBoundedBeforeItIsBilled()
+        await exhaustingTheToolBudgetLetsTheModelWrapUp()
+        await exhaustingTheToolBudgetStillFailsIfTheModelKeepsCalling()
+        await batchedToolCallsRunConcurrentlyInOrder()
         toolUsesPersistAndSettleOnReload()
         renamesAndPinsSurviveSavesAndSpareRetention()
         transcriptsExportAndDropOnlyATrailingReply()
@@ -378,6 +381,99 @@ struct AIChatTests {
             fed.utf8.count <= AIToolLoopProvider.maxResultBytes + 32,
             "a huge result is cut to the per-call ceiling before it enters the context")
         expect(fed.hasSuffix("truncated."), "and says it was cut rather than pretending it was all")
+    }
+
+    static func exhaustingTheToolBudgetLetsTheModelWrapUp() async {
+        let callsToFill = AIToolLoopProvider.maxTurnResultBytes / AIToolLoopProvider.maxResultBytes
+        let batch: [AIStreamEvent] = (0...callsToFill).map { index in
+            .toolCallRequested(AIToolCall(id: "c\(index)", name: "fs__read", arguments: "{}"))
+        }
+        let base = ScriptedProvider(rounds: [batch, [.text("summary"), .finished]])
+        let invoker = RecordingInvoker(
+            result: String(repeating: "x", count: AIToolLoopProvider.maxResultBytes))
+        let events = await collect(loop(base, invoker, maxRounds: 5))
+        expect(
+            invoker.calls.count == callsToFill,
+            "calls past the turn's tool output budget are skipped instead of invoked")
+        expect(
+            events.contains(.text("summary")) && events.last == .finished,
+            "exhausting the tool output budget gives the model a wrap-up round to answer")
+        let results = base.requests[1].messages.compactMap(\.toolResult)
+        expect(
+            results.count == callsToFill + 1 && results.last?.isError == true,
+            "every call in the round still gets a matching tool result, with overflow marked as an error")
+    }
+
+    static func exhaustingTheToolBudgetStillFailsIfTheModelKeepsCalling() async {
+        let callsToFill = AIToolLoopProvider.maxTurnResultBytes / AIToolLoopProvider.maxResultBytes
+        let batch: [AIStreamEvent] = (0..<callsToFill).map { index in
+            .toolCallRequested(AIToolCall(id: "c\(index)", name: "fs__read", arguments: "{}"))
+        }
+        let base = ScriptedProvider(rounds: [
+            batch,
+            [.toolCallRequested(AIToolCall(id: "extra", name: "fs__read", arguments: "{}"))]
+        ])
+        let invoker = RecordingInvoker(
+            result: String(repeating: "x", count: AIToolLoopProvider.maxResultBytes))
+        var failure: String?
+        do {
+            for try await _ in loop(base, invoker, maxRounds: 5).stream(Self.turn) {}
+        } catch {
+            failure = error.localizedDescription
+        }
+        expect(
+            failure == "Stopped because this turn's tool output budget is used up.",
+            "a model that ignores the budget wrap-up and keeps calling tools still fails cleanly")
+    }
+
+    static func batchedToolCallsRunConcurrentlyInOrder() async {
+        final class OverlapTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var inFlight = 0
+            private(set) var maxInFlight = 0
+            func enter() {
+                lock.lock()
+                inFlight += 1
+                maxInFlight = max(maxInFlight, inFlight)
+                lock.unlock()
+            }
+            func exit() {
+                lock.lock()
+                inFlight -= 1
+                lock.unlock()
+            }
+        }
+        let tracker = OverlapTracker()
+        let base = ScriptedProvider(rounds: [
+            [
+                .toolCallRequested(AIToolCall(id: "c1", name: "fs__read", arguments: "{}")),
+                .toolCallRequested(AIToolCall(id: "c2", name: "fs__read", arguments: "{}")),
+                .toolCallRequested(AIToolCall(id: "c3", name: "fs__read", arguments: "{}"))
+            ],
+            [.text("done"), .finished]
+        ])
+        let provider = AIToolLoopProvider(
+            base: base,
+            tools: [
+                AITool(
+                    name: "fs__read", description: "", parameters: .object([:]), origin: "Files",
+                    title: "read")
+            ],
+            maxRounds: 5
+        ) { call in
+            tracker.enter()
+            try? await Task.sleep(for: .milliseconds(80))
+            tracker.exit()
+            return AIToolResult(callID: call.id, content: "res-\(call.id)", isError: false)
+        }
+        let events = await collect(provider)
+        expect(
+            tracker.maxInFlight >= 2,
+            "independent tool calls in the same round run concurrently")
+        let resultIDs = base.requests[1].messages.compactMap(\.toolResult).map(\.callID)
+        expect(
+            resultIDs == ["c1", "c2", "c3"] && events.last == .finished,
+            "and their results are appended in the original call order")
     }
 
     static func toolUsesPersistAndSettleOnReload() {

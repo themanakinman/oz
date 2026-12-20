@@ -13,11 +13,9 @@ struct HTTPAIProvider: AIProvider {
         AIProviderStream { continuation in
             // Detached on purpose: the byte loop and JSON decoding never touch the main actor.
             let task = Task.detached {
-                let session = Self.makeSession()
-                defer { session.invalidateAndCancel() }
                 do {
                     let urlRequest = try makeURLRequest(request)
-                    let (bytes, response) = try await session.bytes(for: urlRequest)
+                    let (bytes, response) = try await Self.session.bytes(for: urlRequest)
                     guard let response = response as? HTTPURLResponse else {
                         throw AIProviderError.responseFailed(
                             "The provider returned an invalid HTTP response.")
@@ -95,12 +93,13 @@ struct HTTPAIProvider: AIProvider {
         return "oz-oai/\(version)"
     }
 
-    private static func makeSession() -> URLSession {
+    /// Shared ephemeral session keeps HTTP/2 & TLS connections warm across tool rounds without disk caching.
+    private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         return URLSession(configuration: configuration)
-    }
+    }()
 
     private static func statusMessage(_ response: HTTPURLResponse) -> String {
         switch response.statusCode {

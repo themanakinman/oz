@@ -19,6 +19,58 @@ if (command === "claude" && args.includes("--permission-prompt-tool")) {
   process.exit(0);
 }
 
+// Antigravity's persistent stream-json session across Oz tool-loop rounds.
+if (command === "agy" && args.includes("--json-schema")) {
+  antigravityToolLoop();
+  process.exit(0);
+}
+
+function antigravityToolLoop() {
+  const emit = (message) => fs.writeSync(1, JSON.stringify(message) + "\n");
+  const agentName = args[args.indexOf("--agent") + 1];
+  const agent = path.join(process.cwd(), ".agents/agents", agentName + ".md");
+  const agentText = fs.readFileSync(agent, "utf8");
+  record("agy-agent.log", agentText);
+  record("agy-agent-mode.log", (fs.statSync(agent).mode & 0o777).toString(8));
+  record("agy-workspace.log", process.cwd());
+  record("agy-autoupdate.log", process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? "");
+  const modelIndex = args.indexOf("--model");
+  const model = modelIndex >= 0 ? args[modelIndex + 1] : "";
+
+  for (const line of lines()) {
+    const request = JSON.parse(line);
+    const content = request.message.content;
+    record("agy-content.log", content);
+    if (agentText.includes("search_web")) {
+      for (const state of ["ACTIVE", "DONE"]) {
+        emit({ event: "step_update", step_update: {
+          step_type: "tool", state, tool_name: "search_web", tool_info: { parameters: { query: "Oz search" } }
+        }});
+      }
+    }
+    let result = null;
+    if (content.includes("Tool results (continue with structured JSON text and calls):\n")) {
+      const items = JSON.parse(
+        content.split("Tool results (continue with structured JSON text and calls):\n")[1]);
+      result = items.find(item => item.tool_result);
+    } else if (content.includes("Conversation:\n")) {
+      const conversation = JSON.parse(content.split("Conversation:\n")[1]);
+      result = conversation.find(message => message.tool_result);
+    }
+    const output = result && model !== "repeat"
+      ? { text: "Tool returned: " + result.tool_result.content, calls: [] }
+      : { text: "", calls: [{ name: model === "unoffered" ? "native_shell" : "safe_echo",
+          arguments: model === "malformed" ? "[]" : JSON.stringify({ message: "one" }) }] };
+    emit({ event: "step_update", step_update: {
+      step_type: "agent_response", state: "DONE", text_delta: JSON.stringify(output)
+    }});
+    emit({ event: "result", result: {
+      status: "SUCCESS", response: JSON.stringify(output), structured_output: output,
+      usage: { input_tokens: 20, output_tokens: 4 }
+    }});
+  }
+}
+
 function claudeToolLoop() {
   const configPath = args[args.indexOf("--mcp-config") + 1];
   record("claude-mcp-config.log", fs.readFileSync(configPath, "utf8"));

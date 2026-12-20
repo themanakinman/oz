@@ -250,6 +250,7 @@ struct InstalledAITests {
     }
 
     private static func antigravityRunsOzsToolLoop(_ fixture: Fixture) async {
+        let spawnsBefore = fixture.read("agy-args.log").split(separator: "\n").count
         let box = ToolBox()
         let base = InstalledCLIProvider(
             kind: .antigravity, executable: fixture.executables[.antigravity],
@@ -288,6 +289,10 @@ struct InstalledAITests {
                 "the next CLI round receives tool results with call IDs")
             let arguments = fixture.lastArguments("agy-args.log")
             expect(arguments.contains("--json-schema"), "offered tools constrain the final CLI response")
+            let spawnsAfter = fixture.read("agy-args.log").split(separator: "\n").count
+            expect(
+                spawnsAfter - spawnsBefore == 1,
+                "a multi-round Antigravity tool turn reuses one persistent CLI session")
         } catch { expect(false, "Antigravity completes a multi-round Oz tool turn: \(error)") }
     }
 

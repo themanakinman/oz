@@ -10,9 +10,17 @@ struct AIToolLoopProvider: AIProvider {
     private let maxRounds: Int?
     static let maxResultBytes = 32_768
     /// Results bypass `boundedContext`, so the turn carries its own ceiling for what they add.
-    static let maxTurnResultBytes = 131_072
+    static let maxTurnResultBytes = 524_288
     /// Each round resends the whole turn, so with no round cap its growth has to end somewhere.
-    static let maxTurnHistoryBytes = 1_048_576
+    static let maxTurnHistoryBytes = 2_097_152
+
+    private static let maxConcurrentCalls = 6
+    private static let serialFileTools: Set<String> = Set(
+        ["write_file", "edit_file", "create_directory", "move_path", "trash_path", "restore_file"]
+            .map { AIFileTools.prefix + $0 })
+
+    private static let budgetExhaustedMessage =
+        "This turn's tool output budget is used up. Stop calling tools and answer with what you have so far."
 
     init(
         base: any AIProvider, tools: [AITool], maxRounds: Int?,
@@ -47,6 +55,7 @@ struct AIToolLoopProvider: AIProvider {
         var spent = 0
         var carried = 0
         var rounds = 0
+        var budgetExhausted = false
         while maxRounds.map({ rounds < $0 }) ?? (carried < Self.maxTurnHistoryBytes) {
             rounds += 1
             let round = try await streamRound(
@@ -55,26 +64,93 @@ struct AIToolLoopProvider: AIProvider {
                 continuation.yield(.finished)
                 return
             }
+            if budgetExhausted {
+                throw AIProviderError.responseFailed("Stopped because this turn's tool output budget is used up.")
+            }
             messages.append(
                 AIMessage(role: .assistant, text: round.text, toolCalls: round.calls))
             carried += round.text.utf8.count + round.calls.reduce(0) { $0 + $1.arguments.utf8.count }
-            for call in round.calls {
-                try Task.checkCancellation()
+            let resolved: [(call: AIToolCall, tool: AITool)] = try round.calls.map { call in
                 guard let tool = tools.first(where: { $0.name == call.name }) else {
                     throw AIProviderError.responseFailed("The model requested a tool that was not offered.")
                 }
-                guard spent < Self.maxTurnResultBytes else {
-                    throw AIProviderError.responseFailed("Stopped because this turn's tool output budget is used up.")
-                }
-                continuation.yield(
-                    .toolCall(
-                        id: call.id, origin: tool.origin,
-                        title: AIFileTools.activity(name: call.name, arguments: call.arguments) ?? tool.title))
-                let result = await bounded(invoke(call), spent: &spent)
-                continuation.yield(.toolResult(id: call.id, isError: result.isError))
-                carried += result.content.utf8.count
-                messages.append(AIMessage(role: .tool, text: "", toolResult: result))
+                return (call, tool)
             }
+            var index = 0
+            while index < resolved.count {
+                try Task.checkCancellation()
+                let entry = resolved[index]
+                if spent >= Self.maxTurnResultBytes {
+                    continuation.yield(
+                        .toolCall(
+                            id: entry.call.id, origin: entry.tool.origin,
+                            title: AIFileTools.activity(name: entry.call.name, arguments: entry.call.arguments)
+                                ?? entry.tool.title))
+                    let result = AIToolResult.failure(entry.call.id, Self.budgetExhaustedMessage)
+                    continuation.yield(.toolResult(id: entry.call.id, isError: true))
+                    carried += result.content.utf8.count
+                    messages.append(AIMessage(role: .tool, text: "", toolResult: result))
+                    index += 1
+                    continue
+                }
+                let batchEnd: Int
+                if Self.serialFileTools.contains(entry.call.name) {
+                    batchEnd = index + 1
+                } else {
+                    let remaining = Self.maxTurnResultBytes - spent
+                    let slots = max(1, (remaining + Self.maxResultBytes - 1) / Self.maxResultBytes)
+                    let limit = min(resolved.count, index + min(Self.maxConcurrentCalls, slots))
+                    var end = index + 1
+                    while end < limit, !Self.serialFileTools.contains(resolved[end].call.name) {
+                        end += 1
+                    }
+                    batchEnd = end
+                }
+                let batch = resolved[index..<batchEnd]
+                for item in batch {
+                    continuation.yield(
+                        .toolCall(
+                            id: item.call.id, origin: item.tool.origin,
+                            title: AIFileTools.activity(name: item.call.name, arguments: item.call.arguments)
+                                ?? item.tool.title))
+                }
+                let rawResults: [AIToolResult]
+                if batch.count == 1 {
+                    rawResults = [await invoke(entry.call)]
+                } else {
+                    let calls = batch.map(\.call)
+                    rawResults = await withTaskGroup(of: (Int, AIToolResult).self) { group in
+                        for (offset, call) in calls.enumerated() {
+                            group.addTask { [invoke] in (offset, await invoke(call)) }
+                        }
+                        var ordered = Array<AIToolResult?>(repeating: nil, count: calls.count)
+                        for await (offset, result) in group {
+                            ordered[offset] = result
+                        }
+                        return ordered.compactMap { $0 }
+                    }
+                }
+                try Task.checkCancellation()
+                for raw in rawResults {
+                    let result = bounded(raw, spent: &spent)
+                    continuation.yield(.toolResult(id: result.callID, isError: result.isError))
+                    carried += result.content.utf8.count
+                    messages.append(AIMessage(role: .tool, text: "", toolResult: result))
+                }
+                index = batchEnd
+            }
+            if spent >= Self.maxTurnResultBytes {
+                budgetExhausted = true
+            }
+        }
+        if budgetExhausted {
+            let round = try await streamRound(
+                request.continuing(with: messages, tools: tools), into: continuation)
+            guard !round.calls.isEmpty else {
+                continuation.yield(.finished)
+                return
+            }
+            throw AIProviderError.responseFailed("Stopped because this turn's tool output budget is used up.")
         }
         throw AIProviderError.responseFailed("Stopped after \(rounds) rounds of tool calls.")
     }
@@ -105,15 +181,19 @@ struct AIToolLoopProvider: AIProvider {
 
     private func bounded(_ result: AIToolResult, spent: inout Int) -> AIToolResult {
         guard spent < Self.maxTurnResultBytes else {
-            return .failure(result.callID, "This turn's tool output budget is used up.")
+            return .failure(result.callID, Self.budgetExhaustedMessage)
         }
         let allowance = min(Self.maxResultBytes, Self.maxTurnResultBytes - spent)
         let utf8 = result.content.utf8
         spent += min(utf8.count, allowance)
-        guard utf8.count > allowance else { return result }
+        let exhausted = spent >= Self.maxTurnResultBytes
+        let truncated = utf8.count > allowance
+        guard truncated || exhausted else { return result }
         // A cut can land mid-scalar; `String(decoding:)` turns the remainder into a replacement.
-        let content = String(decoding: Array(utf8.prefix(allowance)), as: UTF8.self)
-        return AIToolResult(
-            callID: result.callID, content: content + "\n…truncated.", isError: result.isError)
+        let body = truncated
+            ? String(decoding: Array(utf8.prefix(allowance)), as: UTF8.self) + "\n…truncated."
+            : result.content
+        let content = exhausted ? body + "\n" + Self.budgetExhaustedMessage : body
+        return AIToolResult(callID: result.callID, content: content, isError: result.isError)
     }
 }

@@ -78,6 +78,7 @@ struct FileSearchSessionTests {
         await unchangedPolicyKeepsResults()
         await blankQueryLoadsRecents()
         await filterChangeRerunsTheQuery()
+        await prunesNonMatchingStaleResultsImmediately()
 
         print(failures == 0 ? "File search session tests passed" : "\(failures) tests failed")
         exit(failures == 0 ? 0 : 1)
@@ -182,6 +183,20 @@ struct FileSearchSessionTests {
         expect(
             snapshot.calls == ["report", "report [Images]"],
             "narrowing the filter re-runs the same words, and re-stating it runs nothing")
+    }
+
+    static func prunesNonMatchingStaleResultsImmediately() async {
+        let probe = FileSearchProbe()
+        let session = makeSession(probe: probe, debounce: .milliseconds(80))
+        session.search("report")
+        await waitUntil { session.state == .ready }
+        expect(session.results.first?.name == "report", "initial query publishes a matching file")
+
+        session.search("restaurants near me")
+        expect(
+            session.results.isEmpty,
+            "non-matching stale file results are cleared immediately before the debounce fires")
+        session.cancel()
     }
 
     static func makeSession(probe: FileSearchProbe, debounce: Duration) -> FileSearchSession {

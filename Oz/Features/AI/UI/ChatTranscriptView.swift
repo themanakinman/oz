@@ -254,8 +254,9 @@ private struct ChatMessageView: View, @MainActor Equatable {
         if message.text.isEmpty, message.searches.isEmpty, message.toolUses.isEmpty,
             message.reasoning.isEmpty, message.state == .streaming
         {
-            ThinkingIndicator(status: status ?? AIThinkingStatus(phrase: "Thinking", opacity: 1))
-                .padding(metrics.spacing.md)
+            ThinkingIndicator()
+                .padding(.horizontal, metrics.spacing.sm)
+                .padding(.vertical, metrics.spacing.md)
         } else {
             bubbleContent
                 .font(metrics.typography.rowTitle)
@@ -480,19 +481,17 @@ private struct ChatReasoningBlock: View {
 
 private struct ThinkingIndicator: View {
     @Environment(\.metrics) private var metrics
-    let status: AIThinkingStatus
 
     @State private var isVisible = false
+
     var body: some View {
-        HStack(spacing: 6) {
-            reasoningWord
-            HStack(spacing: 0) {
-                ForEach(0..<3) { index in
-                    ThinkingDot(index: index)
-                }
+        HStack(spacing: 0) {
+            ForEach(0..<3) { index in
+                ThinkingDot(index: index)
             }
-            .padding(.leading, -5)
         }
+        .font(metrics.typography.rowTitle)
+        .foregroundStyle(.primary)
         .opacity(isVisible ? 1 : 0)
         .offset(y: isVisible ? 0 : 3)
         .animation(.easeOut(duration: 0.18), value: isVisible)
@@ -500,14 +499,7 @@ private struct ThinkingIndicator: View {
             isVisible = true
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(status.phrase)…")
-    }
-
-    private var reasoningWord: some View {
-        Text(status.phrase)
-            .font(metrics.typography.rowTitle)
-            .tracking(0.9)
-            .foregroundStyle(Theme.Colors.textPrimary.opacity(status.opacity))
+        .accessibilityLabel("Thinking…")
     }
 }
 

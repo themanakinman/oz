@@ -1,7 +1,17 @@
 import Foundation
 
 struct InstalledCLIProvider: AIProvider {
+    @MainActor
+    private final class PersistentSession {
+        var runner: InstalledCLITurnRunner?
+
+        isolated deinit {
+            runner?.closePersistentSession()
+        }
+    }
+
     private let makeRunner: @MainActor @Sendable () -> InstalledCLITurnRunner
+    private let persistent: PersistentSession?
 
     @MainActor
     init(
@@ -13,12 +23,24 @@ struct InstalledCLIProvider: AIProvider {
                 kind: kind, executable: executable, model: model, effort: effort,
                 workspace: workspace, toolServers: toolServers)
         }
+        persistent = kind == .antigravity ? PersistentSession() : nil
     }
 
     func stream(_ request: AIRequest) -> AIProviderStream {
         AIProviderStream { continuation in
             let task = Task { @MainActor in
-                let runner = makeRunner()
+                let runner: InstalledCLITurnRunner
+                if let persistent, !request.tools.isEmpty {
+                    if let existing = persistent.runner {
+                        runner = existing
+                    } else {
+                        let created = makeRunner()
+                        persistent.runner = created
+                        runner = created
+                    }
+                } else {
+                    runner = makeRunner()
+                }
                 defer { withExtendedLifetime(runner) {} }
                 do {
                     for try await event in runner.stream(request) { continuation.yield(event) }
@@ -68,6 +90,7 @@ private final class InstalledCLITurnRunner {
     private let toolServers: AIToolServerSession?
 
     private var token: TurnToken?
+    private var roundToken: TurnToken?
     private var process: Process?
     private var continuation: AIProviderStream.Continuation?
     private var outputBuffer = Data()
@@ -78,6 +101,8 @@ private final class InstalledCLITurnRunner {
     private var antigravityTools: [AITool] = []
     private var antigravityWebSearch = false
     private var antigravitySchema: String?
+    private var antigravityKeepAlive = false
+    private var antigravityAwaitingFollowUp = false
     private var promptFileURL: URL?
     private var activeExecutable: URL?
     /// What this turn armed, empty on every route and every turn that offers no server.
@@ -130,6 +155,26 @@ private final class InstalledCLITurnRunner {
         else {
             continuation.finish(
                 throwing: AIProviderError.unavailable("There is no user message to send."))
+            return
+        }
+        // Reuse the live Antigravity CLI across tool-loop rounds instead of cold-spawning each time.
+        if kind == .antigravity,
+            antigravityAwaitingFollowUp,
+            let process, process.isRunning,
+            input != nil,
+            request.tools == antigravityTools,
+            request.webSearch == antigravityWebSearch,
+            let followUp = try? AntigravityToolProtocol.followUpPrompt(request)
+        {
+            antigravityAwaitingFollowUp = false
+            hasStreamedText = false
+            self.roundToken = token
+            self.continuation = continuation
+            do {
+                write(try AntigravityLaunch.userMessage(followUp), closing: false)
+            } catch {
+                fail("Oz could not frame the Antigravity request.")
+            }
             return
         }
         let resolvedExecutable: URL?
@@ -279,14 +324,16 @@ private final class InstalledCLITurnRunner {
         self.process = process
         activeExecutable = executable
         self.token = token
+        self.roundToken = token
         self.continuation = continuation
         guard kind != .grok else { return }
         input = stdin.fileHandleForWriting
         // A child that exits before reading must fail the write, not SIGPIPE Oz.
         _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         if kind == .antigravity {
+            antigravityKeepAlive = !request.tools.isEmpty
             do {
-                write(try AntigravityLaunch.userMessage(prompt), closing: true)
+                write(try AntigravityLaunch.userMessage(prompt), closing: !antigravityKeepAlive)
             } catch {
                 fail("Oz could not frame the Antigravity request.")
             }
@@ -562,11 +609,20 @@ private final class InstalledCLITurnRunner {
         } else if let error = frame.error {
             fail(error)
         } else if frame.completed {
+            let keepOpen = antigravityKeepAlive && frame.events.contains {
+                if case .toolCallRequested = $0 { return true }
+                return false
+            }
+            roundToken = nil
             continuation?.yield(.finished)
             continuation?.finish()
             continuation = nil
-            // A stream-json turn is answered; closing stdin is what lets the child leave.
-            write(Data(), closing: true)
+            if keepOpen {
+                antigravityAwaitingFollowUp = true
+            } else {
+                // A stream-json turn is answered; closing stdin is what lets the child leave.
+                write(Data(), closing: true)
+            }
         }
     }
 
@@ -613,19 +669,33 @@ private final class InstalledCLITurnRunner {
     }
 
     private func fail(_ message: String) {
+        roundToken = nil
+        antigravityKeepAlive = false
+        antigravityAwaitingFollowUp = false
         continuation?.finish(throwing: AIProviderError.responseFailed(message))
         continuation = nil
         process?.terminate()
     }
 
     private func cancel(_ token: TurnToken) {
-        guard self.token === token else { return }
+        guard self.roundToken === token else { return }
+        cancelActiveTurn()
+    }
+
+    func closePersistentSession() {
+        antigravityKeepAlive = false
+        antigravityAwaitingFollowUp = false
+        guard process != nil else { return }
+        write(Data(), closing: true)
         cancelActiveTurn()
     }
 
     private func cancelActiveTurn() {
+        antigravityKeepAlive = false
+        antigravityAwaitingFollowUp = false
         removeAntigravityWorkspace()
         cancelConsents()
+        roundToken = nil
         continuation?.finish(throwing: CancellationError())
         continuation = nil
         process?.terminate()
@@ -712,12 +782,15 @@ private final class InstalledCLITurnRunner {
         antigravityTools = []
         antigravityWebSearch = false
         antigravitySchema = nil
+        antigravityKeepAlive = false
+        antigravityAwaitingFollowUp = false
         cancelConsents()
         process?.terminationHandler = nil
         (process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
         (process?.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
         process = nil
         token = nil
+        roundToken = nil
         continuation = nil
         outputBuffer.removeAll(keepingCapacity: false)
         errorBuffer.removeAll(keepingCapacity: false)
